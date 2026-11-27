@@ -16,14 +16,17 @@ The widget defaults to the `right` section of the bar.
 
 - **UTC header and today filter**: The panel header displays the current UTC date (explicitly labelled `UTC`) and filters launches by their `net` UTC calendar date.
 - **Today or upcoming fallback**: When today (UTC) has SpaceX-operated launches (`launch_service_provider.id === 121`), all of today's SpaceX flights are listed in numbered order (`1, 2, 3, ...`). When today (UTC) has zero SpaceX launches, the panel clearly labels that today has none and falls back to showing up to 5 upcoming SpaceX launches.
-- **More button**: Clicking **More** (or pressing `Enter` on a selected row) opens `https://spacelaunchnow.me/launch/{slug}` in your browser after validating the slug, falling back to `https://www.spacex.com/launches/` if the slug is missing or invalid. It never opens raw URLs from the API JSON payload.
+- **More and Official buttons**: Clicking **More** (or pressing `Enter` on a selected row) opens `https://spacelaunchnow.me/launch/{slug}` in your browser after validating the slug, falling back to `https://www.spacex.com/launches/` if the slug is missing or invalid. When the secondary detailed payload provides a verified `https://(www.)spacex.com/launches/<path>` link in `info_urls`, a smaller **Official** button appears directly below **More**; when no verified SpaceX mission page is present, **Official** is hidden and **More** remains on every row. It never opens the Launch Library 2 API `url` field or arbitrary hosts.
 - **Keyboard navigation**: `Up` / `Down` move row selection, `Enter` opens **More** for the selected row, `Esc` closes the panel, and `Tab` / `Shift+Tab` switches bar panels.
 
 ## Network and privacy
 
-- **Requests**: In-process Qt `XMLHttpRequest` (`GET` only) to the single exact URL `https://ll.thespacedevs.com/2.3.0/launches/upcoming/?lsp__id=121&limit=10` with `Accept: application/json`. Any other URL or redirect off `ll.thespacedevs.com` / `/2.3.0/launches/upcoming/` is refused.
-- **When**: Fetches only when the panel opens or when you click **Refresh**, with a 10-minute in-memory cache and cooldown. Nothing runs while the panel is closed.
-- **Size and time limits**: Responses are capped at 256 KiB (checked at headers, while loading, via a 100 ms in-flight watchdog, and before parsing). Requests time out after 10 seconds with a visible error and no automatic retries.
+- **Two-stage requests**: In-process Qt `XMLHttpRequest` (`GET` only, `Accept: application/json`) to two exact allowlisted Launch Library 2 URLs on `ll.thespacedevs.com`:
+  1. Primary: `https://ll.thespacedevs.com/2.3.0/launches/upcoming/?lsp__id=121&limit=10` (normal mode, **256 KiB** cap).
+  2. Secondary (non-blocking, fired only after primary success): `https://ll.thespacedevs.com/2.3.0/launches/upcoming/?lsp__id=121&mode=detailed&limit=5` (**512 KiB** cap). Any failure, timeout, over-cap response, redirect, or invalid JSON in the secondary request is swallowed silently and leaves the loaded primary list intact.
+  Any other URL or redirect off `https://ll.thespacedevs.com/2.3.0/launches/upcoming/` is refused.
+- **When**: Fetches only when the panel opens or when you click **Refresh**, backed by a **15-minute** in-memory cache and cooldown. Normal opens within 15 minutes use **0** requests; a cold load or **Refresh** after the cooldown uses at most two requests. Nothing runs while the panel is closed.
+- **Size and time limits**: Primary responses are capped at 256 KiB and detailed responses at 512 KiB (checked at headers, while loading, via a 100 ms in-flight watchdog, and before parsing). Requests time out after 10 seconds with no automatic retries.
 
 ## Attribution
 

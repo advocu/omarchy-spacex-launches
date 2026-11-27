@@ -95,11 +95,27 @@ Panel {
         return error === root.reasonClosed || error === root.reasonReplaced
     }
 
-    function applySelection(items, nowMs) {
+    function applySelection(items, nowMs, preserveIndex) {
         var nextView = LL.selectLaunches(items, nowMs)
         root.view = nextView
-        root.selectedIndex = -1
+        if (typeof preserveIndex === "number" && preserveIndex >= 0 && preserveIndex < nextView.items.length) {
+            root.selectedIndex = preserveIndex
+        } else {
+            root.selectedIndex = -1
+        }
         root.feedState = nextView.items.length > 0 ? "ready" : "empty"
+    }
+
+    function startDetailedFetch() {
+        root.startRequest(LL.DETAILED_URL, function(error, text) {
+            if (root.cancelled(error) || error) return
+            var updated = LL.applyDetailedResult(root.cachedItems, error, text)
+            text = ""
+            if (updated === root.cachedItems) return
+            root.cachedItems = updated
+            var prevSelected = root.selectedIndex
+            root.applySelection(root.cachedItems, root.headerNow || Date.now(), prevSelected)
+        })
     }
 
     function loadLaunches() {
@@ -135,6 +151,7 @@ Panel {
             root.loadedAt = Date.now()
             root.headerNow = root.loadedAt
             root.applySelection(root.cachedItems, root.loadedAt)
+            root.startDetailedFetch()
         })
     }
 
@@ -193,6 +210,12 @@ Panel {
     function openMore(slug) {
         var url = LL.moreUrl(slug)
         if (LL.isAllowedOpenUrl(url)) Qt.openUrlExternally(url)
+    }
+
+    // Opens only an allowlisted https://(www.)spacex.com/launches/<path> URL
+    // extracted from the detailed payload's info_urls.
+    function openOfficial(url) {
+        if (LL.isAllowedOfficialUrl(url)) Qt.openUrlExternally(url)
     }
 
     Timer {
@@ -343,7 +366,7 @@ Panel {
                             spacing: Style.space(8)
 
                             Column {
-                                width: parent.width - moreButton.width - parent.spacing
+                                width: parent.width - actionColumn.width - parent.spacing
                                 spacing: Style.space(2)
 
                                 Text {
@@ -385,15 +408,40 @@ Panel {
                                 }
                             }
 
-                            Button {
-                                id: moreButton
-                                text: "More"
-                                bordered: true
-                                foreground: root.textColor
-                                fontFamily: root.fontFamily
-                                anchors.verticalCenter: parent.verticalCenter
-                                tooltipText: "Open launch details in browser"
-                                onClicked: root.openMore(launchCard.modelData.slug)
+                            Column {
+                                id: actionColumn
+                                width: Math.max(moreButton.implicitWidth, officialButton.visible ? officialButton.implicitWidth : 0)
+                                spacing: Style.space(4)
+                                anchors.top: parent.top
+
+                                Button {
+                                    id: moreButton
+                                    width: actionColumn.width
+                                    text: "More"
+                                    bordered: true
+                                    foreground: root.textColor
+                                    fontFamily: root.fontFamily
+                                    fontSize: Style.font.caption
+                                    horizontalPadding: Style.space(8)
+                                    verticalPadding: Style.space(3)
+                                    tooltipText: "Open launch details in browser"
+                                    onClicked: root.openMore(launchCard.modelData.slug)
+                                }
+
+                                Button {
+                                    id: officialButton
+                                    width: actionColumn.width
+                                    visible: typeof launchCard.modelData.officialUrl === "string" && launchCard.modelData.officialUrl !== ""
+                                    text: "Official"
+                                    bordered: true
+                                    foreground: root.textColor
+                                    fontFamily: root.fontFamily
+                                    fontSize: Style.font.caption
+                                    horizontalPadding: Style.space(8)
+                                    verticalPadding: Style.space(3)
+                                    tooltipText: "Open official SpaceX mission page"
+                                    onClicked: root.openOfficial(launchCard.modelData.officialUrl)
+                                }
                             }
                         }
 

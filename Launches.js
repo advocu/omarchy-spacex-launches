@@ -5,15 +5,21 @@
 // under a plain JavaScript engine in tests.
 
 var MAX_BYTES = 262144          // 256 KiB
+var MAX_DETAILED_BYTES = 524288 // 512 KiB
 var TIMEOUT_MS = 10000          // 10 s per request
-var CACHE_MS = 10 * 60 * 1000   // 10 min in-memory cache cooldown
+var CACHE_MS = 15 * 60 * 1000   // 15 min in-memory cache cooldown
 var MAX_UPCOMING = 5
 var MAX_SLUG_CHARS = 128
 var SPACEX_LSP_ID = 121
 
 var UPCOMING_URL = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?lsp__id=121&limit=10"
+var DETAILED_URL = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?lsp__id=121&mode=detailed&limit=5"
 var ALLOWED_REDIRECT_BASE = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/"
 var FALLBACK_OPEN_URL = "https://www.spacex.com/launches/"
+var OFFICIAL_PREFIXES = [
+    "https://www.spacex.com/launches/",
+    "https://spacex.com/launches/",
+]
 var MORE_PREFIX = "https://spacelaunchnow.me/launch/"
 var MORE_APP_PREFIX = "https://spacelaunchnow.app/launch/"
 
@@ -46,7 +52,13 @@ function isValidSlug(slug) {
 }
 
 function isAllowedRequestUrl(url) {
-    return url === UPCOMING_URL
+    return url === UPCOMING_URL || url === DETAILED_URL
+}
+
+function maxBytesForUrl(url) {
+    if (url === UPCOMING_URL) return MAX_BYTES
+    if (url === DETAILED_URL) return MAX_DETAILED_BYTES
+    return 0
 }
 
 function isAllowedRedirectUrl(url) {
@@ -58,6 +70,29 @@ function isAllowedRedirectUrl(url) {
     if (rest.charAt(0) !== "?") return false
     if (rest.indexOf("#") !== -1) return false
     return !/[\s\u0000-\u001f\u007f]/.test(rest)
+}
+
+function isAllowedOfficialUrl(url) {
+    if (typeof url !== "string") return false
+    var path = ""
+    for (var i = 0; i < OFFICIAL_PREFIXES.length; i++) {
+        if (url.indexOf(OFFICIAL_PREFIXES[i]) === 0) {
+            path = url.substring(OFFICIAL_PREFIXES[i].length)
+            break
+        }
+    }
+    if (!path || path.length > 256) return false
+    if (path.indexOf("..") !== -1 || path.indexOf("//") !== -1) return false
+    if (path.charAt(path.length - 1) === "/") {
+        path = path.substring(0, path.length - 1)
+    }
+    if (!path) return false
+    if (!/^[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(path)) return false
+    var parts = path.split("/")
+    for (var j = 0; j < parts.length; j++) {
+        if (parts[j] === "." || parts[j] === "..") return false
+    }
+    return true
 }
 
 function isAllowedOpenUrl(url) {
@@ -150,6 +185,14 @@ function cleanText(s, maxChars) {
 
 // ---------------------------------------------------------------- parser
 
+function cleanId(rawId) {
+    if (typeof rawId !== "string") return ""
+    var id = rawId.trim()
+    if (id.length === 0 || id.length > 128) return ""
+    if (/[\u0000-\u001f\u007f]/.test(id)) return ""
+    return id
+}
+
 function parseUpcoming(jsonText) {
     if (typeof jsonText !== "string" || jsonText.trim() === "") {
         return { error: "Empty response from Launch Library 2.", results: [] }
@@ -172,6 +215,7 @@ function parseUpcoming(jsonText) {
         var name = cleanText(raw.name || "", 160)
         if (!name) continue
 
+        var id = cleanId(raw.id)
         var net = typeof raw.net === "string" ? raw.net.trim() : ""
         var netLabel = formatNetUtc(net)
         var rawSlug = typeof raw.slug === "string" ? raw.slug.trim() : ""
@@ -187,17 +231,126 @@ function parseUpcoming(jsonText) {
             : ""
 
         out.push({
+            id: id,
             name: name,
             net: net,
             netLabel: netLabel,
             slug: slug,
             status: status,
             pad: pad,
-            vehicle: vehicle
+            vehicle: vehicle,
+            officialUrl: ""
         })
     }
 
     return { error: "", results: out }
+}
+
+function officialUrlFromList(list) {
+    if (!Array.isArray(list)) return ""
+    for (var i = 0; i < list.length; i++) {
+        var entry = list[i]
+        var candidate = ""
+        if (typeof entry === "string") {
+            candidate = entry.trim()
+        } else if (entry && typeof entry === "object" && typeof entry.url === "string") {
+            candidate = entry.url.trim()
+        }
+        if (candidate && isAllowedOfficialUrl(candidate)) return candidate
+    }
+    return ""
+}
+
+function officialUrlFromDetailedItem(raw) {
+    if (!isSpaceXLaunch(raw)) return ""
+    var url = officialUrlFromList(raw.info_urls)
+    if (url) return url
+    return officialUrlFromList(raw.infoURLs)
+}
+
+function parseDetailedOfficials(jsonText) {
+    if (typeof jsonText !== "string" || jsonText.trim() === "") {
+        return { error: "Empty response from Launch Library 2.", results: [] }
+    }
+    var data
+    try {
+        data = JSON.parse(jsonText)
+    } catch (e) {
+        return { error: "Invalid JSON from Launch Library 2.", results: [] }
+    }
+    if (!data || !Array.isArray(data.results)) {
+        return { error: "Unexpected response format from Launch Library 2.", results: [] }
+    }
+
+    var out = []
+    for (var i = 0; i < data.results.length; i++) {
+        var raw = data.results[i]
+        if (!isSpaceXLaunch(raw)) continue
+        var officialUrl = officialUrlFromDetailedItem(raw)
+        if (!officialUrl) continue
+        var id = cleanId(raw.id)
+        var rawSlug = typeof raw.slug === "string" ? raw.slug.trim() : ""
+        var slug = isValidSlug(rawSlug) ? rawSlug : ""
+        if (!id && !slug) continue
+        out.push({
+            id: id,
+            slug: slug,
+            officialUrl: officialUrl
+        })
+    }
+
+    return { error: "", results: out }
+}
+
+function cloneItemWithOfficial(item, officialUrl) {
+    var copy = {}
+    for (var k in item) {
+        if (Object.prototype.hasOwnProperty.call(item, k) && k !== "url") {
+            copy[k] = item[k]
+        }
+    }
+    copy.officialUrl = officialUrl
+    return copy
+}
+
+function mergeOfficialUrls(primaryItems, officialItems) {
+    if (!Array.isArray(primaryItems)) return []
+    var byId = {}
+    var bySlug = {}
+    if (Array.isArray(officialItems)) {
+        for (var i = 0; i < officialItems.length; i++) {
+            var row = officialItems[i]
+            if (!row || typeof row !== "object") continue
+            if (!isAllowedOfficialUrl(row.officialUrl)) continue
+            var rowId = cleanId(row.id)
+            var rowSlug = typeof row.slug === "string" ? row.slug.trim() : ""
+            if (rowId && !byId[rowId]) byId[rowId] = row.officialUrl
+            if (rowSlug && isValidSlug(rowSlug) && !bySlug[rowSlug]) bySlug[rowSlug] = row.officialUrl
+        }
+    }
+
+    var out = []
+    for (var j = 0; j < primaryItems.length; j++) {
+        var item = primaryItems[j]
+        if (!item || typeof item !== "object") continue
+        var itemId = cleanId(item.id)
+        var itemSlug = typeof item.slug === "string" ? item.slug.trim() : ""
+        var matched = ""
+        if (itemId && byId[itemId]) {
+            matched = byId[itemId]
+        } else if (itemSlug && bySlug[itemSlug]) {
+            matched = bySlug[itemSlug]
+        }
+        out.push(cloneItemWithOfficial(item, matched))
+    }
+    return out
+}
+
+function applyDetailedResult(primaryItems, error, text) {
+    if (typeof error === "string" && error !== "") return primaryItems
+    var parsed = parseDetailedOfficials(text)
+    if (parsed.error) return primaryItems
+    return mergeOfficialUrls(primaryItems, parsed.results)
 }
 
 function selectLaunches(spaceXItems, nowMs) {
@@ -290,10 +443,11 @@ function utf8Length(s) {
     return n
 }
 
-function overCap(s) {
+function overCap(s, cap) {
+    var limit = typeof cap === "number" && isFinite(cap) ? cap : MAX_BYTES
     if (typeof s !== "string") return false
-    if (s.length > MAX_BYTES) return true
-    return utf8Length(s) > MAX_BYTES
+    if (s.length > limit) return true
+    return utf8Length(s) > limit
 }
 
 // ---------------------------------------------------------------- request
@@ -308,6 +462,8 @@ function startGet(xhr, url, onDone) {
         return null
     }
 
+    var cap = maxBytesForUrl(url)
+    var capLabel = Math.round(cap / 1024) + " KiB"
     var handle = { finished: false, url: url }
 
     function finish(error, text) {
@@ -339,7 +495,7 @@ function startGet(xhr, url, onDone) {
             if (!redirectOk()) return fail("Refused: the site redirected off the allowed URL.")
             if (!statusOk()) return fail("Launch Library answered HTTP " + xhr.status + ".")
             var len = parseInt(xhr.getResponseHeader("Content-Length") || "", 10)
-            if (isFinite(len) && len > MAX_BYTES) return fail("Refused: response larger than 256 KiB.")
+            if (isFinite(len) && len > cap) return fail("Refused: response larger than " + capLabel + ".")
             var type = String(xhr.getResponseHeader("Content-Type") || "").toLowerCase()
             if (type && type.indexOf("json") === -1) return fail("Unexpected response type from Launch Library 2.")
         } else if (state === 3) {                // LOADING
@@ -350,7 +506,7 @@ function startGet(xhr, url, onDone) {
             if (xhr.status === 0) return fail("Network error: could not reach ll.thespacedevs.com.")
             if (!statusOk()) return fail("Launch Library answered HTTP " + xhr.status + ".")
             var text = xhr.responseText
-            if (overCap(text)) { text = ""; return fail("Refused: response larger than 256 KiB.") }
+            if (overCap(text, cap)) { text = ""; return fail("Refused: response larger than " + capLabel + ".") }
             finish("", typeof text === "string" ? text : "")
         }
     }
@@ -359,7 +515,7 @@ function startGet(xhr, url, onDone) {
         if (handle.finished) return
         var state = xhr.readyState
         if (state !== 3 && state !== 4) return
-        if (overCap(xhr.responseText)) fail("Refused: response larger than 256 KiB.")
+        if (overCap(xhr.responseText, cap)) fail("Refused: response larger than " + capLabel + ".")
     }
     handle.timeout = function () {
         fail("Timed out after " + Math.round(TIMEOUT_MS / 1000) + " s.")
