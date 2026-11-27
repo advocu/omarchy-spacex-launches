@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.advocu.spacex-launches",
+  "name": "SpaceX Launches",
+  "version": "1.0.0",
+  "author": "Suyash Verma",
+  "license": "MIT",
+  "description": "A strictly unofficial SpaceX Launches bar widget showing today's SpaceX-operated launches (UTC) or upcoming flights from Launch Library 2.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "SpaceX Launches",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
