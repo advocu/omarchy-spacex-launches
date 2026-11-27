@@ -2,6 +2,8 @@
 
 SpaceX Launches is a strictly unofficial Omarchy bar plugin that shows SpaceX-operated launches from Launch Library 2 / The Space Devs. It is not affiliated with, endorsed by, or supported by SpaceX.
 
+![SpaceX Launches panel preview](preview.png)
+
 Plain QML and JavaScript for Omarchy 4.x. It writes no files, uses no API keys, and performs no background polling while closed.
 
 ## Install
