@@ -7,10 +7,13 @@
 var MAX_BYTES = 262144          // 256 KiB
 var MAX_DETAILED_BYTES = 524288 // 512 KiB
 var TIMEOUT_MS = 10000          // 10 s per request
-var CACHE_MS = 15 * 60 * 1000   // 15 min in-memory cache cooldown
+var CACHE_MS = 30 * 60 * 1000   // 30 min in-memory cache TTL
+var FORCE_GUARD_MS = 15 * 1000    // 15 s anti-double-click guard for manual Refresh
 var MAX_UPCOMING = 5
 var MAX_SLUG_CHARS = 128
 var SPACEX_LSP_ID = 121
+var ATTRIBUTION_LINE = "Data from Launch Library 2 / The Space Devs \u00b7 Official links: SpaceX"
+var UNOFFICIAL_LINE = "This is a strictly unofficial plugin and is not affiliated with, endorsed by, or supported by SpaceX."
 
 var UPCOMING_URL = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?lsp__id=121&limit=10"
 var DETAILED_URL = "https://ll.thespacedevs.com/2.3.0/launches/upcoming/?lsp__id=121&mode=detailed&limit=5"
@@ -32,6 +35,240 @@ var MONTHS_SHORT = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
 ]
+
+// ---------------------------------------------------------------- process-wide cache
+
+var cacheState = {
+    hasCache: false,
+    items: [],
+    loadedAt: 0,
+    lastForceAt: null,
+    enrichedKeys: {},
+    detailedComplete: false,
+    detailedFailed: false
+}
+
+function cloneItem(item) {
+    if (!item || typeof item !== "object") return item
+    var copy = {}
+    for (var k in item) {
+        if (Object.prototype.hasOwnProperty.call(item, k) && k !== "url") {
+            copy[k] = item[k]
+        }
+    }
+    if (typeof copy.officialUrl !== "string") copy.officialUrl = ""
+    return copy
+}
+
+function cloneItems(items) {
+    if (!Array.isArray(items)) return []
+    var out = []
+    for (var i = 0; i < items.length; i++) {
+        out.push(cloneItem(items[i]))
+    }
+    return out
+}
+
+function itemCacheKey(item) {
+    if (!item || typeof item !== "object") return ""
+    var id = cleanId(item.id)
+    if (id) return "id:" + id
+    var slug = typeof item.slug === "string" ? item.slug.trim() : ""
+    if (isValidSlug(slug)) return "slug:" + slug
+    return ""
+}
+
+function markItemsEnriched(items) {
+    if (!Array.isArray(items)) return
+    for (var i = 0; i < items.length; i++) {
+        var key = itemCacheKey(items[i])
+        if (key) cacheState.enrichedKeys[key] = true
+    }
+}
+
+function allItemsEnriched(items) {
+    if (!Array.isArray(items) || items.length === 0) return false
+    for (var i = 0; i < items.length; i++) {
+        var key = itemCacheKey(items[i])
+        if (!key || cacheState.enrichedKeys[key] !== true) return false
+    }
+    return true
+}
+
+function resetCache() {
+    cacheState.hasCache = false
+    cacheState.items = []
+    cacheState.loadedAt = 0
+    cacheState.lastForceAt = null
+    cacheState.enrichedKeys = {}
+    cacheState.detailedComplete = false
+    cacheState.detailedFailed = false
+}
+
+function hasCache() {
+    return cacheState.hasCache
+}
+
+function getCachedItems() {
+    return cloneItems(cacheState.items)
+}
+
+function getCacheLoadedAt() {
+    return cacheState.loadedAt
+}
+
+function isCacheFresh(now) {
+    var refNow = now === undefined ? Date.now() : now
+    return cacheState.hasCache && isFresh(cacheState.loadedAt, refNow)
+}
+
+function isForceBlocked(now) {
+    if (typeof cacheState.lastForceAt !== "number" || !isFinite(cacheState.lastForceAt)) return false
+    var refNow = now === undefined ? Date.now() : now
+    return typeof refNow === "number" &&
+        isFinite(refNow) &&
+        cacheState.lastForceAt <= refNow &&
+        (refNow - cacheState.lastForceAt) < FORCE_GUARD_MS
+}
+
+function recordForce(now) {
+    cacheState.lastForceAt = typeof now === "number" && isFinite(now) ? now : Date.now()
+}
+
+function carryOfficialUrls(previousItems, nextItems) {
+    if (!Array.isArray(nextItems)) return []
+    var byId = {}
+    var bySlug = {}
+    if (Array.isArray(previousItems)) {
+        for (var i = 0; i < previousItems.length; i++) {
+            var prev = previousItems[i]
+            if (!prev || typeof prev !== "object") continue
+            var prevUrl = typeof prev.officialUrl === "string" ? prev.officialUrl.trim() : ""
+            if (!isAllowedOfficialUrl(prevUrl)) continue
+            var pid = cleanId(prev.id)
+            var pslug = typeof prev.slug === "string" ? prev.slug.trim() : ""
+            if (pid && !byId[pid]) byId[pid] = prevUrl
+            if (pslug && isValidSlug(pslug) && !bySlug[pslug]) bySlug[pslug] = prevUrl
+        }
+    }
+
+    var out = []
+    for (var j = 0; j < nextItems.length; j++) {
+        var item = nextItems[j]
+        if (!item || typeof item !== "object") continue
+        var nextUrl = typeof item.officialUrl === "string" ? item.officialUrl.trim() : ""
+        if (!isAllowedOfficialUrl(nextUrl)) {
+            nextUrl = ""
+            var itemId = cleanId(item.id)
+            var itemSlug = typeof item.slug === "string" ? item.slug.trim() : ""
+            if (itemId && byId[itemId]) {
+                nextUrl = byId[itemId]
+            } else if (itemSlug && isValidSlug(itemSlug) && bySlug[itemSlug]) {
+                nextUrl = bySlug[itemSlug]
+            }
+        }
+        out.push(cloneItemWithOfficial(item, nextUrl))
+    }
+    return out
+}
+
+function rememberPrimary(items, now) {
+    var carried = carryOfficialUrls(cacheState.items, Array.isArray(items) ? items : [])
+    cacheState.items = carried
+    cacheState.hasCache = true
+    cacheState.loadedAt = typeof now === "number" && isFinite(now) ? now : Date.now()
+    cacheState.detailedFailed = false
+    cacheState.detailedComplete = carried.length > 0 && allItemsEnriched(carried)
+}
+
+function rememberDetailed(items) {
+    var next = cloneItems(Array.isArray(items) ? items : [])
+    cacheState.items = next
+    markItemsEnriched(next)
+    cacheState.detailedComplete = true
+    cacheState.detailedFailed = false
+}
+
+function markDetailedCancelled() {
+    cacheState.detailedComplete = false
+}
+
+function markDetailedFailed() {
+    cacheState.detailedComplete = false
+    cacheState.detailedFailed = true
+}
+
+function shouldFetchDetailed() {
+    if (!cacheState.hasCache) return false
+    if (cacheState.items.length === 0) return false
+    if (cacheState.detailedComplete) return false
+    if (cacheState.detailedFailed) return false
+    if (allItemsEnriched(cacheState.items)) {
+        cacheState.detailedComplete = true
+        return false
+    }
+    return true
+}
+
+// Decides what Panel.loadLaunches should do on open or manual Refresh.
+// Records the force timestamp when action === "force" so the 15 s guard
+// applies to subsequent manual Refresh clicks.
+function planOpen(now, force) {
+    var refNow = typeof now === "number" && isFinite(now) ? now : Date.now()
+    var isForce = force === true
+    var cached = cacheState.hasCache
+    var cachedCopy = cached ? getCachedItems() : []
+
+    if (isForce && isForceBlocked(refNow)) {
+        return {
+            action: "force-blocked",
+            items: cachedCopy,
+            fetchPrimary: false,
+            fetchDetailed: false,
+            showUpdating: false,
+            keepExisting: true
+        }
+    }
+    if (isForce) {
+        recordForce(refNow)
+        return {
+            action: "force",
+            items: cachedCopy,
+            fetchPrimary: true,
+            fetchDetailed: false,
+            showUpdating: cached,
+            keepExisting: cached
+        }
+    }
+    if (isCacheFresh(refNow)) {
+        return {
+            action: "fresh",
+            items: cachedCopy,
+            fetchPrimary: false,
+            fetchDetailed: shouldFetchDetailed(),
+            showUpdating: false,
+            keepExisting: true
+        }
+    }
+    if (cached) {
+        return {
+            action: "swr",
+            items: cachedCopy,
+            fetchPrimary: true,
+            fetchDetailed: false,
+            showUpdating: true,
+            keepExisting: true
+        }
+    }
+    return {
+        action: "cold",
+        items: [],
+        fetchPrimary: true,
+        fetchDetailed: false,
+        showUpdating: false,
+        keepExisting: false
+    }
+}
 
 // ---------------------------------------------------------------- cache & URLs
 
@@ -353,11 +590,19 @@ function applyDetailedResult(primaryItems, error, text) {
     return mergeOfficialUrls(primaryItems, parsed.results)
 }
 
+function upcomingFallbackLines(todayDateString) {
+    return {
+        line1: "No SpaceX launches today (" + todayDateString + " UTC).",
+        line2: "Showing next upcoming flights:"
+    }
+}
+
 function selectLaunches(spaceXItems, nowMs) {
     if (!Array.isArray(spaceXItems) || spaceXItems.length === 0) {
         return {
             mode: "empty",
             label: "No upcoming SpaceX launches found.",
+            sublabel: "",
             items: []
         }
     }
@@ -389,6 +634,7 @@ function selectLaunches(spaceXItems, nowMs) {
         return {
             mode: "empty",
             label: "No upcoming SpaceX launches found.",
+            sublabel: "",
             items: []
         }
     }
@@ -408,6 +654,7 @@ function selectLaunches(spaceXItems, nowMs) {
         return {
             mode: "today",
             label: "SpaceX launches today (" + today + " UTC)",
+            sublabel: "",
             items: todayItems
         }
     }
@@ -420,9 +667,11 @@ function selectLaunches(spaceXItems, nowMs) {
     }
 
     var upcoming = futureOrToday.concat(earlier).slice(0, MAX_UPCOMING)
+    var lines = upcomingFallbackLines(today)
     return {
         mode: "upcoming",
-        label: "No SpaceX launches today (" + today + " UTC). Showing next upcoming flights:",
+        label: lines.line1,
+        sublabel: lines.line2,
         items: upcoming
     }
 }

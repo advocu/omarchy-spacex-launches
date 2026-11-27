@@ -25,7 +25,11 @@ The widget defaults to the `right` section of the bar.
   1. Primary: `https://ll.thespacedevs.com/2.3.0/launches/upcoming/?lsp__id=121&limit=10` (normal mode, **256 KiB** cap).
   2. Secondary (non-blocking, fired only after primary success): `https://ll.thespacedevs.com/2.3.0/launches/upcoming/?lsp__id=121&mode=detailed&limit=5` (**512 KiB** cap). Any failure, timeout, over-cap response, redirect, or invalid JSON in the secondary request is swallowed silently and leaves the loaded primary list intact.
   Any other URL or redirect off `https://ll.thespacedevs.com/2.3.0/launches/upcoming/` is refused.
-- **When**: Fetches only when the panel opens or when you click **Refresh**, backed by a **15-minute** in-memory cache and cooldown. Normal opens within 15 minutes use **0** requests; a cold load or **Refresh** after the cooldown uses at most two requests. Nothing runs while the panel is closed.
+- **When**: Fetches only when the panel opens or when you click **Refresh**, backed by a **30-minute** process-wide in-memory cache (`Launches.js` `.pragma library` — no files written, so uninstall leaves nothing).
+  - **Fresh (< 30 minutes)**: Opening the panel renders immediately with **0** requests. If the panel was previously closed mid-enrichment, reopening runs only the missing secondary request.
+  - **Stale-While-Revalidate (>= 30 minutes)**: Opening the panel still shows the last cached list immediately while **Refresh** shows `Updating…`. A failed revalidation keeps the cached list visible with a short inline error note.
+  - **Manual Refresh**: Bypasses the 30-minute TTL, debounced for **15 seconds** to prevent accidental double-clicks.
+  - **Secondary skip**: Secondary enrichment is skipped whenever all visible rows' Official URLs are already known, and nothing runs while the panel is closed.
 - **Size and time limits**: Primary responses are capped at 256 KiB and detailed responses at 512 KiB (checked at headers, while loading, via a 100 ms in-flight watchdog, and before parsing). Requests time out after 10 seconds with no automatic retries.
 
 ## Attribution

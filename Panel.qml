@@ -25,11 +25,10 @@ Panel {
     // Feed state: "idle", "loading", "ready", "empty", "error".
     property string feedState: "idle"
     property string feedError: ""
-    property var cachedItems: []
-    property bool hasCache: false
-    property double loadedAt: 0
+    property string inlineError: ""
+    property bool updating: false
     property double headerNow: Date.now()
-    property var view: ({ mode: "empty", label: "", items: [] })
+    property var view: ({ mode: "empty", label: "", sublabel: "", items: [] })
     property int selectedIndex: -1
 
     // The one in-flight request (a Launches.js handle), or null.
@@ -40,7 +39,7 @@ Panel {
     onOpenedChanged: {
         if (root.opened) {
             root.headerNow = Date.now()
-            root.loadLaunches()
+            root.loadLaunches(false)
         } else {
             root.selectedIndex = -1
             root.cancelRequest(root.reasonClosed)
@@ -107,51 +106,101 @@ Panel {
     }
 
     function startDetailedFetch() {
+        if (!LL.shouldFetchDetailed()) return
         root.startRequest(LL.DETAILED_URL, function(error, text) {
-            if (root.cancelled(error) || error) return
-            var updated = LL.applyDetailedResult(root.cachedItems, error, text)
-            text = ""
-            if (updated === root.cachedItems) return
-            root.cachedItems = updated
-            var prevSelected = root.selectedIndex
-            root.applySelection(root.cachedItems, root.headerNow || Date.now(), prevSelected)
-        })
-    }
-
-    function loadLaunches() {
-        var now = Date.now()
-        root.headerNow = now
-        if (root.hasCache && LL.isFresh(root.loadedAt, now)) {
-            root.applySelection(root.cachedItems, now)
-            return
-        }
-        if (root.feedState === "loading") return
-        root.feedState = "loading"
-        root.feedError = ""
-        root.startRequest(LL.UPCOMING_URL, function(error, text) {
             if (root.cancelled(error)) {
-                if (root.hasCache) root.applySelection(root.cachedItems, Date.now())
-                else root.feedState = "idle"
+                LL.markDetailedCancelled()
                 return
             }
             if (error) {
-                root.feedState = "error"
-                root.feedError = error
+                LL.markDetailedFailed()
+                return
+            }
+            var baseItems = LL.getCachedItems()
+            var updated = LL.applyDetailedResult(baseItems, error, text)
+            text = ""
+            if (updated === baseItems) {
+                LL.markDetailedFailed()
+                return
+            }
+            LL.rememberDetailed(updated)
+            var prevSelected = root.selectedIndex
+            root.applySelection(LL.getCachedItems(), root.headerNow || Date.now(), prevSelected)
+        })
+    }
+
+    function loadLaunches(force) {
+        var now = Date.now()
+        root.headerNow = now
+        var plan = LL.planOpen(now, force === true)
+
+        if (plan.keepExisting && LL.hasCache()) {
+            root.applySelection(plan.items, now, root.selectedIndex)
+        }
+
+        if (plan.action === "force-blocked") {
+            return
+        }
+
+        if (plan.showUpdating) {
+            root.updating = true
+        }
+
+        if (!plan.fetchPrimary) {
+            root.updating = false
+            if (plan.fetchDetailed) {
+                root.startDetailedFetch()
+            }
+            return
+        }
+
+        if (!plan.keepExisting) {
+            if (root.feedState === "loading") return
+            root.feedState = "loading"
+            root.feedError = ""
+            root.inlineError = ""
+        }
+
+        root.startRequest(LL.UPCOMING_URL, function(error, text) {
+            if (error === root.reasonReplaced) return
+            root.updating = false
+            if (root.cancelled(error)) {
+                if (LL.hasCache()) {
+                    root.applySelection(LL.getCachedItems(), root.headerNow || Date.now(), root.selectedIndex)
+                } else {
+                    root.feedState = "idle"
+                }
+                return
+            }
+            if (error) {
+                if (LL.hasCache()) {
+                    root.inlineError = error
+                } else {
+                    root.feedState = "error"
+                    root.feedError = error
+                }
                 return
             }
             var parsed = LL.parseUpcoming(text)
             text = ""
             if (parsed.error) {
-                root.feedState = "error"
-                root.feedError = parsed.error
+                if (LL.hasCache()) {
+                    root.inlineError = parsed.error
+                } else {
+                    root.feedState = "error"
+                    root.feedError = parsed.error
+                }
                 return
             }
-            root.cachedItems = parsed.results
-            root.hasCache = true
-            root.loadedAt = Date.now()
-            root.headerNow = root.loadedAt
-            root.applySelection(root.cachedItems, root.loadedAt)
-            root.startDetailedFetch()
+            var loadedAt = Date.now()
+            root.headerNow = loadedAt
+            root.inlineError = ""
+            root.feedError = ""
+            LL.rememberPrimary(parsed.results, loadedAt)
+            root.applySelection(LL.getCachedItems(), loadedAt, root.selectedIndex)
+            if (LL.shouldFetchDetailed()) {
+                root.startDetailedFetch()
+            }
         })
     }
 
@@ -293,12 +342,12 @@ Panel {
 
                     Button {
                         id: refreshButton
-                        text: root.feedState === "loading" ? "Loading\u2026" : "Refresh"
+                        text: root.updating ? "Updating\u2026" : (root.feedState === "loading" && !LL.hasCache() ? "Loading\u2026" : "Refresh")
                         bordered: true
                         foreground: root.textColor
                         fontFamily: root.fontFamily
                         anchors.verticalCenter: parent.verticalCenter
-                        onClicked: root.loadLaunches()
+                        onClicked: root.loadLaunches(true)
                         Keys.onPressed: function(event) {
                             if (event.key === Qt.Key_Escape) {
                                 root.close()
@@ -317,18 +366,45 @@ Panel {
                 }
 
                 // ---- Status / mode label
-                Text {
+                Column {
                     width: parent.width
-                    textFormat: Text.PlainText
-                    wrapMode: Text.WordWrap
-                    text: root.feedState === "loading" ? "Loading SpaceX launches\u2026"
-                        : root.feedState === "error" ? root.feedError
-                        : root.feedState === "empty" ? (root.view.label || "No upcoming SpaceX launches found.")
-                        : root.feedState === "ready" ? root.view.label
-                        : "Open panel to load SpaceX launches."
-                    color: root.feedState === "error" ? root.warnColor : root.secondaryText
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    spacing: Style.space(2)
+
+                    Text {
+                        width: parent.width
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        text: root.feedState === "loading" ? "Loading SpaceX launches\u2026"
+                            : root.feedState === "error" ? root.feedError
+                            : root.feedState === "empty" ? (root.view.label || "No upcoming SpaceX launches found.")
+                            : root.feedState === "ready" ? root.view.label
+                            : "Open panel to load SpaceX launches."
+                        color: root.feedState === "error" ? root.warnColor : root.secondaryText
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: root.feedState === "ready" && typeof root.view.sublabel === "string" && root.view.sublabel !== ""
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        text: root.view.sublabel || ""
+                        color: root.secondaryText
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                    }
+
+                    Text {
+                        width: parent.width
+                        visible: root.inlineError !== "" && root.feedState !== "error"
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        text: root.inlineError
+                        color: root.warnColor
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                    }
                 }
 
                 // ---- Launch list
@@ -459,7 +535,7 @@ Panel {
                     Text {
                         width: parent.width
                         textFormat: Text.PlainText
-                        text: "Data from Launch Library 2 / The Space Devs"
+                        text: LL.ATTRIBUTION_LINE
                         color: root.textColor
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.bodySmall
@@ -470,7 +546,7 @@ Panel {
                         width: parent.width
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
-                        text: "This is a strictly unofficial plugin and is not affiliated with, endorsed by, or supported by SpaceX."
+                        text: LL.UNOFFICIAL_LINE
                         color: root.secondaryText
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
