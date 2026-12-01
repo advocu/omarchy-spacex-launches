@@ -45,7 +45,8 @@ var cacheState = {
     lastForceAt: null,
     enrichedKeys: {},
     detailedComplete: false,
-    detailedFailed: false
+    detailedFailed: false,
+    pendingDetailedVisible: null
 }
 
 function cloneItem(item) {
@@ -81,6 +82,11 @@ function itemCacheKey(item) {
 function markItemsEnriched(items) {
     if (!Array.isArray(items)) return
     for (var i = 0; i < items.length; i++) {
+        // Record every passed item with a cache key as checked, including
+        // rows with an empty officialUrl ("checked, none found"), so a
+        // Refresh does not re-run mode=detailed for that id. Callers must
+        // pass only the SpaceX rows the detailed (limit=5) response
+        // actually returned, not the whole primary cache (D2).
         var key = itemCacheKey(items[i])
         if (key) cacheState.enrichedKeys[key] = true
     }
@@ -103,6 +109,7 @@ function resetCache() {
     cacheState.enrichedKeys = {}
     cacheState.detailedComplete = false
     cacheState.detailedFailed = false
+    cacheState.pendingDetailedVisible = null
 }
 
 function hasCache() {
@@ -181,32 +188,61 @@ function rememberPrimary(items, now) {
     cacheState.detailedComplete = carried.length > 0 && allItemsEnriched(carried)
 }
 
-function rememberDetailed(items) {
+function snapshotVisibleForDetailed(now) {
+    // Capture the visible keys at detailed-request start (D5). Only a
+    // later successful rememberDetailed consumes this snapshot.
+    cacheState.pendingDetailedVisible = cloneItems(visibleItems(now))
+}
+
+function rememberDetailed(items, checkedRows) {
     var next = cloneItems(Array.isArray(items) ? items : [])
     cacheState.items = next
-    markItemsEnriched(next)
-    cacheState.detailedComplete = true
+    // D2: mark the SpaceX rows the detailed (limit=5) response actually
+    // returned, never every cached primary row.
+    markItemsEnriched(Array.isArray(checkedRows) ? checkedRows : [])
+    // D5: also mark the rows that were visible when that request started,
+    // so a visible row the payload omitted is not retried forever.
+    markItemsEnriched(Array.isArray(cacheState.pendingDetailedVisible) ? cacheState.pendingDetailedVisible : [])
+    cacheState.pendingDetailedVisible = null
     cacheState.detailedFailed = false
+    cacheState.detailedComplete = !shouldFetchDetailed(cacheState.loadedAt)
 }
 
 function markDetailedCancelled() {
+    cacheState.pendingDetailedVisible = null
     cacheState.detailedComplete = false
 }
 
 function markDetailedFailed() {
+    cacheState.pendingDetailedVisible = null
     cacheState.detailedComplete = false
     cacheState.detailedFailed = true
 }
 
-function shouldFetchDetailed() {
+function visibleItems(now) {
+    var view = selectLaunches(cacheState.items, now)
+    return view && Array.isArray(view.items) ? view.items : []
+}
+
+function isRowChecked(item) {
+    var key = itemCacheKey(item)
+    return !!(key && cacheState.enrichedKeys[key] === true)
+}
+
+function shouldFetchDetailed(now) {
     if (!cacheState.hasCache) return false
     if (cacheState.items.length === 0) return false
-    if (cacheState.detailedComplete) return false
     if (cacheState.detailedFailed) return false
-    if (allItemsEnriched(cacheState.items)) {
+    var visible = visibleItems(now)
+    if (visible.length === 0) return false
+    // Skip the detailed GET when every currently visible row has already
+    // been checked (including "checked, none found"). A row that later
+    // moves into the visible five is unchecked and triggers a re-check.
+    if (allItemsEnriched(visible)) {
         cacheState.detailedComplete = true
         return false
     }
+    cacheState.detailedComplete = false
     return true
 }
 
@@ -245,7 +281,7 @@ function planOpen(now, force) {
             action: "fresh",
             items: cachedCopy,
             fetchPrimary: false,
-            fetchDetailed: shouldFetchDetailed(),
+            fetchDetailed: shouldFetchDetailed(refNow),
             showUpdating: false,
             keepExisting: true
         }
@@ -539,6 +575,42 @@ function parseDetailedOfficials(jsonText) {
     return { error: "", results: out }
 }
 
+// All SpaceX rows in a successful detailed payload, including those with
+// no official URL. Used to mark "checked, none found" for only the ids
+// the limit=5 response actually returned (D2).
+function parseDetailedChecked(jsonText) {
+    if (typeof jsonText !== "string" || jsonText.trim() === "") {
+        return { error: "Empty response from Launch Library 2.", results: [] }
+    }
+    var data
+    try {
+        data = JSON.parse(jsonText)
+    } catch (e) {
+        return { error: "Invalid JSON from Launch Library 2.", results: [] }
+    }
+    if (!data || !Array.isArray(data.results)) {
+        return { error: "Unexpected response format from Launch Library 2.", results: [] }
+    }
+
+    var out = []
+    for (var i = 0; i < data.results.length; i++) {
+        var raw = data.results[i]
+        if (!isSpaceXLaunch(raw)) continue
+        var officialUrl = officialUrlFromDetailedItem(raw)
+        var id = cleanId(raw.id)
+        var rawSlug = typeof raw.slug === "string" ? raw.slug.trim() : ""
+        var slug = isValidSlug(rawSlug) ? rawSlug : ""
+        if (!id && !slug) continue
+        out.push({
+            id: id,
+            slug: slug,
+            officialUrl: officialUrl
+        })
+    }
+
+    return { error: "", results: out }
+}
+
 function cloneItemWithOfficial(item, officialUrl) {
     var copy = {}
     for (var k in item) {
@@ -674,6 +746,31 @@ function selectLaunches(spaceXItems, nowMs) {
         sublabel: lines.line2,
         items: upcoming
     }
+}
+
+function viewsEqual(a, b) {
+    if (!a || typeof a !== "object" || Array.isArray(a)) return false
+    if (!b || typeof b !== "object" || Array.isArray(b)) return false
+    if (a.mode !== b.mode || a.label !== b.label || a.sublabel !== b.sublabel) return false
+
+    var itemsA = Array.isArray(a.items) ? a.items : []
+    var itemsB = Array.isArray(b.items) ? b.items : []
+    if (itemsA.length !== itemsB.length) return false
+
+    var fields = ["id", "name", "netLabel", "status", "pad", "slug", "officialUrl"]
+    for (var i = 0; i < itemsA.length; i++) {
+        var ia = itemsA[i]
+        var ib = itemsB[i]
+        if (!ia || typeof ia !== "object" || Array.isArray(ia)) return false
+        if (!ib || typeof ib !== "object" || Array.isArray(ib)) return false
+        for (var j = 0; j < fields.length; j++) {
+            var f = fields[j]
+            var va = ia[f] === undefined || ia[f] === null ? "" : ia[f]
+            var vb = ib[f] === undefined || ib[f] === null ? "" : ib[f]
+            if (va !== vb) return false
+        }
+    }
+    return true
 }
 
 // ---------------------------------------------------------------- bytes

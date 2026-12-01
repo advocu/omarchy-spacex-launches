@@ -31,7 +31,7 @@ The widget defaults to the `right` section of the bar.
   - **Fresh (< 30 minutes)**: Opening the panel renders immediately with **0** requests. If the panel was previously closed mid-enrichment, reopening runs only the missing secondary request.
   - **Stale-While-Revalidate (>= 30 minutes)**: Opening the panel still shows the last cached list immediately while **Refresh** shows `Updating…`. A failed revalidation keeps the cached list visible with a short inline error note.
   - **Manual Refresh**: Bypasses the 30-minute TTL, debounced for **15 seconds** to prevent accidental double-clicks.
-  - **Secondary skip**: Secondary enrichment is skipped whenever all visible rows' Official URLs are already known, and nothing runs while the panel is closed.
+  - **Secondary skip**: The detailed (`mode=detailed`, `limit=5`) request is skipped when every visible row has already been checked for an Official link, including rows with none found. Only an unchecked launch id triggers a re-check. After a successful detailed response, the SpaceX ids it returned and the rows that were visible when that request started are marked checked (a failed detailed fetch marks nothing), so a later row that moves into the visible five and was never checked still gets its Official check once. Nothing runs while the panel is closed.
 - **Size and time limits**: Primary responses are capped at 256 KiB and detailed responses at 512 KiB (checked at headers, while loading, via a 100 ms in-flight watchdog, and before parsing). Requests time out after 10 seconds with no automatic retries.
 
 ## Attribution

@@ -19,7 +19,7 @@ Panel {
     readonly property color bodyText: Qt.rgba(root.textColor.r, root.textColor.g, root.textColor.b, 0.90)
     readonly property color secondaryText: Qt.rgba(root.textColor.r, root.textColor.g, root.textColor.b, 0.78)
     readonly property color accentColor: Commons.Color.accent
-    readonly property color warnColor: Commons.Color.warning
+    readonly property color warnColor: Commons.Color.urgent
     readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
     // Feed state: "idle", "loading", "ready", "empty", "error".
@@ -96,7 +96,9 @@ Panel {
 
     function applySelection(items, nowMs, preserveIndex) {
         var nextView = LL.selectLaunches(items, nowMs)
-        root.view = nextView
+        if (!LL.viewsEqual(root.view, nextView)) {
+            root.view = nextView
+        }
         if (typeof preserveIndex === "number" && preserveIndex >= 0 && preserveIndex < nextView.items.length) {
             root.selectedIndex = preserveIndex
         } else {
@@ -106,7 +108,9 @@ Panel {
     }
 
     function startDetailedFetch() {
-        if (!LL.shouldFetchDetailed()) return
+        var now = root.headerNow || Date.now()
+        if (!LL.shouldFetchDetailed(now)) return
+        LL.snapshotVisibleForDetailed(now)
         root.startRequest(LL.DETAILED_URL, function(error, text) {
             if (root.cancelled(error)) {
                 LL.markDetailedCancelled()
@@ -117,13 +121,16 @@ Panel {
                 return
             }
             var baseItems = LL.getCachedItems()
+            var checked = LL.parseDetailedChecked(text)
             var updated = LL.applyDetailedResult(baseItems, error, text)
             text = ""
             if (updated === baseItems) {
                 LL.markDetailedFailed()
                 return
             }
-            LL.rememberDetailed(updated)
+            // Success only: rememberDetailed marks returned SpaceX ids (D2)
+            // plus the visible keys captured at request start (D5).
+            LL.rememberDetailed(updated, checked.results)
             var prevSelected = root.selectedIndex
             root.applySelection(LL.getCachedItems(), root.headerNow || Date.now(), prevSelected)
         })
@@ -198,7 +205,7 @@ Panel {
             root.feedError = ""
             LL.rememberPrimary(parsed.results, loadedAt)
             root.applySelection(LL.getCachedItems(), loadedAt, root.selectedIndex)
-            if (LL.shouldFetchDetailed()) {
+            if (LL.shouldFetchDetailed(loadedAt)) {
                 root.startDetailedFetch()
             }
         })
